@@ -51,10 +51,11 @@ CREATE TABLE IF NOT EXISTS outgoing (
     packet_hash TEXT NOT NULL,
     created INTEGER NOT NULL,
     expires INTEGER NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('READY','OFFERED','DEFERRED','DELIVERED','REJECTED','STOPPED')),
+    state TEXT NOT NULL CHECK(state IN ('READY','OFFERED','DEFERRED','CUSTODIED','RETURNED','DELIVERED','REJECTED','STOPPED')),
     offer_count INTEGER NOT NULL DEFAULT 0,
     offered_at INTEGER,
     receipt TEXT,
+    custody_receipt TEXT,
     receipt_at INTEGER,
     stop_reason TEXT,
     FOREIGN KEY(report, version) REFERENCES reports(report, version),
@@ -74,6 +75,36 @@ CREATE TABLE IF NOT EXISTS incoming (
     PRIMARY KEY(peer, message)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS incoming_pending ON incoming(outcome, expires, message);
+-- 保管台账：只有通过来源签名、本地许可与密封原件检查的来件才进入这里。
+-- 一行对应一件已保管补充材料；review_state 记录有资格人员的审阅决定。
+-- 保管签证 custody_receipt 在采用或退回之后都必须保留，退回绝不改写为采用。
+CREATE TABLE IF NOT EXISTS custody (
+    peer TEXT NOT NULL REFERENCES peers(institution),
+    message TEXT NOT NULL,
+    packet_hash TEXT NOT NULL,
+    report TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK(version > 0),
+    referral TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    content TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    previous TEXT,
+    signed_at INTEGER NOT NULL,
+    issuer TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
+    custodied_at INTEGER NOT NULL,
+    custody_receipt TEXT NOT NULL,
+    review_state TEXT NOT NULL CHECK(review_state IN ('REVIEWING','ADOPTED','RETURNED')),
+    reviewer TEXT,
+    review_reason TEXT,
+    basis TEXT,
+    reviewed_at INTEGER,
+    review_receipt TEXT,
+    PRIMARY KEY(peer, message),
+    FOREIGN KEY(peer, message) REFERENCES incoming(peer, message)
+) STRICT;
+CREATE INDEX IF NOT EXISTS custody_queue ON custody(peer, review_state, custodied_at, message);
+CREATE INDEX IF NOT EXISTS custody_report ON custody(peer, report, version);
 CREATE TABLE IF NOT EXISTS received_reports (
     peer TEXT NOT NULL REFERENCES peers(institution),
     report TEXT NOT NULL,
@@ -117,6 +148,7 @@ export class Database {
       this.sql.exec('BEGIN IMMEDIATE');
       try {
         this.sql.exec(SCHEMA);
+        this.migrate();
         this.run('INSERT OR IGNORE INTO settings(name,value) VALUES (?,?)', 'version', '1');
         this.run('INSERT OR IGNORE INTO settings(name,value) VALUES (?,?)', 'institution', institution);
         this.run('INSERT OR IGNORE INTO settings(name,value) VALUES (?,?)', 'fingerprint', fingerprint);
@@ -134,6 +166,14 @@ export class Database {
     } catch (error) {
       this.sql.close();
       throw error;
+    }
+  }
+
+  migrate() {
+    // 初始快照之后新增的分阶段回签字段；新库已在 SCHEMA 中包含，这里仅补旧库。
+    const columns = this.all('PRAGMA table_info(outgoing)').map((column) => column.name);
+    if (!columns.includes('custody_receipt')) {
+      this.sql.exec('ALTER TABLE outgoing ADD COLUMN custody_receipt TEXT');
     }
   }
 

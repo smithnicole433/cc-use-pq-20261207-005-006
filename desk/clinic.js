@@ -76,6 +76,58 @@ export class ExchangeDesk {
     return this.change('incoming-retry', (now) => this.intake.retry(input, now));
   }
 
+  // 审阅处理：对已保管件提交 ADOPT（采用为当前报告）或 RETURN（退回实验室）。
+  review(input) {
+    return this.change('review-decision', (now) => this.intake.review(input, now));
+  }
+
+  // 两个确定性的审阅入口，等价于 review 携带对应 decision。
+  adoptReview(input) {
+    return this.review({ ...input, decision: 'ADOPT' });
+  }
+
+  returnReview(input) {
+    return this.review({ ...input, decision: 'RETURN' });
+  }
+
+  // 审阅队列/保管台账：可按 peer 与 reviewState（REVIEWING/ADOPTED/RETURNED）筛选。
+  reviews(query = {}) {
+    return this.intake.reviews(query);
+  }
+
+  reviewQueue(query = {}) {
+    return this.intake.reviews(query);
+  }
+
+  reviewDetail(query) {
+    return this.intake.reviewDetail(query);
+  }
+
+  // 便于按保管语义调用的别名。
+  custodies(query = {}) {
+    return this.intake.reviews(query);
+  }
+
+  custodyDetail(query) {
+    return this.intake.reviewDetail(query);
+  }
+
+  reviewReport(input) {
+    return this.review(input);
+  }
+
+  adjudicate(input) {
+    return this.review(input);
+  }
+
+  submitReview(input) {
+    return this.review(input);
+  }
+
+  decideReview(input) {
+    return this.review(input);
+  }
+
   expire(input = {}) {
     shape(input, [], ['peer', 'limit']);
     const peer = input.peer === undefined ? null : id(input.peer);

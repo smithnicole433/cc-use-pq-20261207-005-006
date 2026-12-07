@@ -228,7 +228,17 @@ export function openEnvelope(input, receiver, sender) {
   }
 }
 
-export const outcomes = ['APPLIED', 'ALREADY_CURRENT', 'REJECTED', 'DEFERRED'];
+// 回执阶段：
+// DEFERRED  暂时无法办理（缺许可/时间未到/前序未知），密文保留待重审；
+// CUSTODIED 已通过来源、许可与原件检查，接收方完成保管并签发保管签证；
+// APPLIED   有资格人员审阅后实际采用，报告进入正式当前版本（ALREADY_CURRENT 为同版已采用）；
+// RETURNED  审阅退回实验室，保管签证仍然有效；
+// REJECTED  终局拒绝。ADOPTED 作为 APPLIED 的同义阶段在核验时接受。
+export const outcomes = ['APPLIED', 'ALREADY_CURRENT', 'CUSTODIED', 'RETURNED', 'REJECTED', 'DEFERRED', 'ADOPTED'];
+
+export function isAdoptionOutcome(outcome) {
+  return outcome === 'APPLIED' || outcome === 'ALREADY_CURRENT' || outcome === 'ADOPTED';
+}
 
 function receiptBody(input) {
   shape(input, ['from', 'to', 'message', 'packetHash', 'outcome', 'reason', 'time']);
@@ -237,7 +247,8 @@ function receiptBody(input) {
   id(input.message);
   hex(input.packetHash);
   ensure(outcomes.includes(input.outcome), 'FORMAT', '回执状态无效');
-  id(input.reason);
+  // 原因可以是稳定代码，也可以是审阅退回时的简短说明（不超过 120 字符）。
+  text(input.reason, 120);
   int(input.time);
   return input;
 }

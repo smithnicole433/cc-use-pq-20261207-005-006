@@ -85,3 +85,31 @@ export function prepare(desk, version = 1, overrides = {}) {
 export function offer(desk, message) {
   return desk.offer({ message });
 }
+
+// 对已保管来件提交审阅决定。默认模拟有资格的临床人员通过采用。
+export function reviewDecision(desk, peer, message, decision = 'ADOPT', overrides = {}) {
+  return desk.review({
+    peer,
+    message,
+    decision,
+    reviewer: 'reviewer-chen',
+    reason: decision === 'RETURN' ? 'NEED_METHOD_NOTE' : 'REVIEW_OK',
+    basis: decision === 'RETURN' ? '合成资料：需实验室补充检测方法说明' : '合成资料审阅依据充分',
+    ...overrides,
+  });
+}
+
+// 完整走一遍“送达密文 -> 接收方保管 -> 审阅采用”，返回各阶段结果。
+export function deliverAndAdopt(env, packet, { peer = 'lab', message, reviewer = 'reviewer-chen' } = {}) {
+  const received = env.hospital.receive(packet);
+  const targetMessage = message ?? received.message;
+  const decision = env.hospital.review({
+    peer,
+    message: targetMessage,
+    decision: 'ADOPT',
+    reviewer,
+    reason: 'REVIEW_OK',
+    basis: '合成资料审阅通过',
+  });
+  return { received, decision, message: targetMessage };
+}

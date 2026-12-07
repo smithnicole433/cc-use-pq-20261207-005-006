@@ -67,7 +67,9 @@ test('完整性核对发现篡改的报告内容或许可计数，保留故障�
   authorized(env);
   issue(env.lab);
   const sent = offer(env.lab, prepare(env.lab).message);
-  env.hospital.receive(sent.packet);
+  const custody = env.hospital.receive(sent.packet);
+  env.hospital.review({ peer: 'lab', message: sent.message, decision: 'ADOPT', reviewer: 'reviewer-chen', reason: 'REVIEW_OK' });
+  assert.equal(custody.outcome, 'CUSTODIED');
   assert.equal(env.hospital.verify().receivedVersions, 1);
   const path = join(env.directory, 'hospital.sqlite');
   const raw = new DatabaseSync(path);

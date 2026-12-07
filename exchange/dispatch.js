@@ -5,7 +5,29 @@ import {
 import { event, json, parse } from '../desk/database.js';
 
 export const maximumTtl = 7 * 24 * 60 * 60 * 1000;
+// 只有这些阶段仍可取出密文重复发送；收到可靠保管确认（CUSTODIED）后即停止。
 const active = ['READY', 'OFFERED', 'DEFERRED'];
+const knownStates = [...active, 'CUSTODIED', 'RETURNED', 'DELIVERED', 'REJECTED', 'STOPPED'];
+
+// 送件状态对应的对外办理阶段，供实验室区分“尚需重新提供 / 对方已保管 / 已实际采用”。
+function stageOf(row) {
+  switch (row.state) {
+    case 'DELIVERED':
+      return 'ADOPTED';
+    case 'CUSTODIED':
+      return 'CUSTODIED';
+    case 'RETURNED':
+      return 'RETURNED';
+    case 'DEFERRED':
+      return 'DEFERRED';
+    case 'REJECTED':
+      return 'REJECTED';
+    case 'STOPPED':
+      return 'STOPPED';
+    default:
+      return 'AWAITING_CUSTODY';
+  }
+}
 
 function metadata(row) {
   return {
@@ -15,13 +37,35 @@ function metadata(row) {
     report: row.report,
     version: row.version,
     state: row.state,
+    stage: stageOf(row),
+    custodyConfirmed: row.custody_receipt !== null,
     packetHash: row.packet_hash,
     expires: row.expires,
     offerCount: row.offer_count,
     offeredAt: row.offered_at,
     receiptAt: row.receipt_at,
+    custodyReceiptAt: row.custody_receipt ? parse(row.custody_receipt).body.time : null,
     stopReason: row.stop_reason,
   };
+}
+
+// 回执结果到送件状态的规范映射。
+function stateForOutcome(outcome, currentState) {
+  if (outcome === 'DEFERRED') {
+    return currentState === 'STOPPED' ? currentState : 'DEFERRED';
+  }
+  if (outcome === 'CUSTODIED') {
+    // 本地已停发（撤回/停用/到期）时保留停发标记，但保管事实仍由 custody_receipt 留证。
+    return currentState === 'STOPPED' ? currentState : 'CUSTODIED';
+  }
+  if (outcome === 'RETURNED') {
+    return 'RETURNED';
+  }
+  if (outcome === 'REJECTED') {
+    return 'REJECTED';
+  }
+  // APPLIED / ALREADY_CURRENT / ADOPTED 均表示报告已被实际采用。
+  return 'DELIVERED';
 }
 
 export class Dispatch {
@@ -138,27 +182,52 @@ export class Dispatch {
     if (row.receipt === representation) {
       return event(row.message, metadata(row), { digest: hash(receipt), replay: true });
     }
-    if (row.receipt !== null) {
-      const previous = parse(row.receipt).body;
-      if (previous.outcome !== 'DEFERRED') {
-        if (body.outcome === 'DEFERRED' && body.time <= previous.time) {
+    if (row.custody_receipt === representation) {
+      return event(row.message, metadata(row), { digest: hash(receipt), custodyReplay: true });
+    }
+    // 保管签证单独留档：即使它晚于采用结果到达，也只补登签证，状态绝不退回。
+    if (body.outcome === 'CUSTODIED') {
+      if (row.custody_receipt === null) {
+        this.db.run('UPDATE outgoing SET custody_receipt=? WHERE message=?', representation, row.message);
+      }
+      if (row.state === 'DELIVERED' || row.state === 'RETURNED' || row.state === 'REJECTED'
+        || row.state === 'STOPPED') {
+        return event(row.message, metadata(this.row(row.message)),
+          { digest: hash(receipt), late: true, stage: 'CUSTODIED' });
+      }
+      if (row.receipt !== null) {
+        const previous = parse(row.receipt).body;
+        if (previous.outcome === 'CUSTODIED') {
+          return event(row.message, metadata(row), { digest: hash(receipt), replay: true });
+        }
+        if (body.time < previous.time) {
           return event(row.message, metadata(row), { digest: hash(receipt), late: true });
         }
-        ensure(false, 'RECEIPT_CONFLICT', '已经登记不同的终局回执');
       }
-      if (body.time < previous.time) {
+      this.db.run('UPDATE outgoing SET state=?, receipt=?, custody_receipt=COALESCE(custody_receipt,?), receipt_at=? WHERE message=?',
+        stateForOutcome('CUSTODIED', row.state), representation, representation, now, row.message);
+      return event(row.message, metadata(this.row(row.message)), { digest: hash(receipt), outcome: body.outcome });
+    }
+    if (row.receipt !== null) {
+      const previous = parse(row.receipt).body;
+      const adoptionClass = (outcome) => outcome === 'APPLIED' || outcome === 'ALREADY_CURRENT' || outcome === 'ADOPTED';
+      // 已达到采用终态后，较早的暂存/保管回执按迟到处理；其他不同终局一律冲突。
+      if (adoptionClass(previous.outcome)) {
+        if (body.outcome === 'DEFERRED' || body.outcome === 'CUSTODIED') {
+          return event(row.message, metadata(row), { digest: hash(receipt), late: true });
+        }
+        ensure(false, 'RECEIPT_CONFLICT', '已经登记采用回执，不能登记另一个终局回执');
+      }
+      if (previous.outcome === 'RETURNED' || previous.outcome === 'REJECTED') {
+        ensure(false, 'RECEIPT_CONFLICT', '已经登记审阅退回或拒绝终局回执');
+      }
+      // DEFERRED -> CUSTODIED/APPLIED/RETURNED/REJECTED，或 CUSTODIED -> 审阅终局。
+      if (body.time < previous.time && body.outcome !== previous.outcome) {
         return event(row.message, metadata(row), { digest: hash(receipt), late: true });
       }
     }
-    let state;
-    if (body.outcome === 'DEFERRED') {
-      state = row.state === 'STOPPED' ? row.state : 'DEFERRED';
-    } else if (body.outcome === 'REJECTED') {
-      state = 'REJECTED';
-    } else {
-      state = 'DELIVERED';
-    }
-    this.db.run('UPDATE outgoing SET state=?,receipt=?,receipt_at=? WHERE message=?',
+    const state = stateForOutcome(body.outcome, row.state);
+    this.db.run('UPDATE outgoing SET state=?, receipt=?, receipt_at=? WHERE message=?',
       state, representation, now, row.message);
     return event(row.message, metadata(this.row(row.message)), { digest: hash(receipt), outcome: body.outcome });
   }
@@ -167,8 +236,7 @@ export class Dispatch {
     shape(query, [], ['peer', 'state', 'limit']);
     const peer = query.peer === undefined ? null : id(query.peer);
     const state = query.state ?? null;
-    ensure(state === null || [...active, 'DELIVERED', 'REJECTED', 'STOPPED'].includes(state),
-      'FORMAT', '未知送件状态');
+    ensure(state === null || knownStates.includes(state), 'FORMAT', '未知送件状态');
     const limit = int(query.limit ?? 100, 1, 500);
     return this.db.all(`SELECT * FROM outgoing WHERE (? IS NULL OR peer=?) AND (? IS NULL OR state=?)
       ORDER BY created,message LIMIT ?`, peer, peer, state, state, limit).map(metadata);
@@ -176,6 +244,10 @@ export class Dispatch {
 
   details(message) {
     const row = this.row(message);
-    return { ...metadata(row), receipt: row.receipt ? parse(row.receipt) : null };
+    return {
+      ...metadata(row),
+      receipt: row.receipt ? parse(row.receipt) : null,
+      custodyReceipt: row.custody_receipt ? parse(row.custody_receipt) : null,
+    };
   }
 }

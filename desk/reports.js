@@ -23,6 +23,10 @@ function wireRecord(row) {
   };
 }
 
+export function reportFromColumns(row) {
+  return wireRecord(row);
+}
+
 export function validateReport(report) {
   shape(report, ['report', 'version', 'referral', 'subject', 'content', 'previous', 'signedAt', 'issuer']);
   id(report.report);
@@ -89,35 +93,93 @@ export class Reports {
       id(peer), id(report));
   }
 
-  decide(payload, peer, message, grantId, now) {
-    const report = validateReport(payload);
+  adoptedVersion(peer, report, version) {
+    return this.db.one('SELECT * FROM received_reports WHERE peer=? AND report=? AND version=?',
+      id(peer), id(report), int(version, 1));
+  }
+
+  latestAdopted(peer, report) {
+    return this.db.one('SELECT * FROM received_reports WHERE peer=? AND report=? ORDER BY version DESC LIMIT 1',
+      id(peer), id(report));
+  }
+
+  custodyVersion(peer, report, version) {
+    return this.db.one('SELECT * FROM custody WHERE peer=? AND report=? AND version=?',
+      id(peer), id(report), int(version, 1));
+  }
+
+  latestCustody(peer, report) {
+    return this.db.one('SELECT * FROM custody WHERE peer=? AND report=? ORDER BY version DESC, custodied_at DESC LIMIT 1',
+      id(peer), id(report));
+  }
+
+  // 保管办理时的版本与链检查：只拒绝与已知前序矛盾的包；前序尚未到达时
+  // 留给调用方签发 DEFERRED。已保管但尚未采用的前序不阻止本包入库保管。
+  custodyCheck(report, peer) {
     if (report.issuer !== peer) {
       return { outcome: 'REJECTED', reason: 'ISSUER_MISMATCH' };
     }
-    const digest = hash(report);
-    const exact = this.db.one('SELECT content_hash FROM received_reports WHERE peer=? AND report=? AND version=?',
-      peer, report.report, report.version);
+    const exact = this.adoptedVersion(peer, report.report, report.version);
     if (exact) {
-      return exact.content_hash === digest
+      return exact.content_hash === hash(report)
         ? { outcome: 'ALREADY_CURRENT', reason: 'SAME_REPORT' }
         : { outcome: 'REJECTED', reason: 'REPORT_CONFLICT' };
     }
-    const previous = this.previousAtReceiver(peer, report.report);
-    if (previous && (previous.referral !== report.referral || previous.subject !== report.subject)) {
+    const adoptedLatest = this.latestAdopted(peer, report.report);
+    const knownScope = adoptedLatest ?? this.latestCustody(peer, report.report);
+    if (knownScope && (knownScope.referral !== report.referral || knownScope.subject !== report.subject)) {
       return { outcome: 'REJECTED', reason: 'REPORT_SCOPE' };
     }
-    if (report.version !== (previous?.version ?? 0) + 1) {
+    if (report.version === 1) {
+      if (report.previous !== null) {
+        return { outcome: 'REJECTED', reason: 'REPORT_CHAIN' };
+      }
+      return null;
+    }
+    const predecessor = this.adoptedVersion(peer, report.report, report.version - 1)
+      ?? this.custodyVersion(peer, report.report, report.version - 1);
+    if (!predecessor) {
       return { outcome: 'DEFERRED', reason: 'PREDECESSOR_MISSING' };
+    }
+    if (predecessor.content_hash !== report.previous
+      || predecessor.signed_at > report.signedAt) {
+      return { outcome: 'REJECTED', reason: 'REPORT_CHAIN' };
+    }
+    return null;
+  }
+
+  // 采用闸门：正式当前版本只能按修订链逐版推进。尚未被采用的保管前序
+  // （即使已经在审阅队列中）不能被越过。返回错误码或 null。
+  adoptionGate(custody) {
+    const report = validateReport(reportFromColumns(custody));
+    ensure(hash(report) === custody.content_hash, 'INTEGRITY', '保管报告与摘要不一致');
+    if (report.issuer !== custody.peer) {
+      return 'ISSUER_MISMATCH';
+    }
+    const exact = this.adoptedVersion(custody.peer, custody.report, custody.version);
+    if (exact) {
+      return exact.content_hash === custody.content_hash ? 'ALREADY_CURRENT' : 'REPORT_CONFLICT';
+    }
+    const previous = this.latestAdopted(custody.peer, custody.report);
+    if (previous && (previous.referral !== custody.referral || previous.subject !== custody.subject)) {
+      return 'REPORT_SCOPE';
+    }
+    if (report.version !== (previous?.version ?? 0) + 1) {
+      return 'PREDECESSOR_NOT_ADOPTED';
     }
     if ((previous?.content_hash ?? null) !== report.previous
       || (previous && previous.signed_at > report.signedAt)) {
-      return { outcome: 'REJECTED', reason: 'REPORT_CHAIN' };
+      return 'REPORT_CHAIN';
     }
+    return null;
+  }
+
+  // 审阅采用在同一事务内把保管材料提升为正式接收版本；额度由 Intake 扣减。
+  insertAdopted(custody, now, message) {
     this.db.run(`INSERT INTO received_reports(peer,report,version,referral,subject,content,content_hash,previous,
       signed_at,issuer,received_at,source_message,grant_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    peer, report.report, report.version, report.referral, report.subject, json(report.content), digest,
-    report.previous, report.signedAt, report.issuer, now, message, grantId);
-    return { outcome: 'APPLIED', reason: 'REPORT_ACCEPTED' };
+    custody.peer, custody.report, custody.version, custody.referral, custody.subject, custody.content,
+    custody.content_hash, custody.previous, custody.signed_at, custody.issuer, now, message, custody.grant_id);
   }
 
   received(query) {

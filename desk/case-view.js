@@ -17,5 +17,10 @@ export function referralView(db, input) {
       o.receipt_at AS receiptAt
     FROM outgoing o JOIN reports r ON r.report=o.report AND r.version=o.version
     WHERE r.referral=? AND o.peer=? ORDER BY o.report,o.version,o.message`, referral, peer);
-  return { referral, peer, permits, current, outgoing };
+  const custody = db.all(`SELECT c.message,c.report,c.version,c.review_state AS reviewState,
+      c.reviewer,c.review_reason AS reason,c.custodied_at AS custodiedAt,c.reviewed_at AS reviewedAt,
+      c.packet_hash AS packetHash
+    FROM custody c WHERE c.referral=? AND c.peer=?
+    ORDER BY c.report,c.version,c.custodied_at,c.message`, referral, peer);
+  return { referral, peer, permits, current, custody, outgoing };
 }
